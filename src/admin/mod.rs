@@ -83,6 +83,20 @@ pub(crate) async fn start(port: u16, state: AdminState) -> std::io::Result<()> {
                         Err(e) => Err(e),
                     }
                 }
+            }).filter_map(|res| async move {
+                // hyper treats any Err item from the accept stream as fatal and
+                // stops serving, so a client that connects and hangs up before
+                // completing the TLS handshake (port scanner, health check,
+                // curl with a bad CA) used to kill the whole admin listener
+                // until the process restarted. Drop that one connection and
+                // keep accepting.
+                match res {
+                    Ok(stream) => Some(Ok::<_, std::io::Error>(stream)),
+                    Err(err) => {
+                        log::warn!("admin api: dropping connection: {err}");
+                        None
+                    }
+                }
             }));
             let acceptor = hyper::server::accept::from_stream(stream);
             axum::Server::builder(acceptor)

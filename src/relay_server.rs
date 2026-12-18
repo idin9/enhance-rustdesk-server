@@ -37,6 +37,15 @@ lazy_static::lazy_static! {
     static ref USAGE: RwLock<HashMap<String, Usage>> = Default::default();
     static ref BLACKLIST: RwLock<HashSet<String>> = Default::default();
     static ref BLOCKLIST: RwLock<HashSet<String>> = Default::default();
+    // Cumulative relayed bytes per client IP, for AAA quota enforcement and reporting.
+    static ref IP_USAGE: RwLock<HashMap<String, u64>> = Default::default();
+    static ref CONN_RATE_LIMITER: crate::common::IpRateLimiter = {
+        let limit = crate::common::get_arg_or("CONN_RATE_LIMIT", "120".to_owned())
+            .parse().unwrap_or(120);
+        let window = crate::common::get_arg_or("CONN_RATE_WINDOW_SECS", "60".to_owned())
+            .parse().unwrap_or(60);
+        crate::common::IpRateLimiter::new(limit, window)
+    };
 }
 
 static DOWNGRADE_THRESHOLD_100: AtomicUsize = AtomicUsize::new(66); // 0.66
@@ -44,6 +53,8 @@ static DOWNGRADE_START_CHECK: AtomicUsize = AtomicUsize::new(1_800_000); // in m
 static LIMIT_SPEED: AtomicUsize = AtomicUsize::new(32 * 1024 * 1024); // in bit/s
 static TOTAL_BANDWIDTH: AtomicUsize = AtomicUsize::new(1024 * 1024 * 1024); // in bit/s
 static SINGLE_BANDWIDTH: AtomicUsize = AtomicUsize::new(128 * 1024 * 1024); // in bit/s
+// Per-IP cumulative relay quota in bytes; 0 disables enforcement.
+static QUOTA_BYTES: AtomicUsize = AtomicUsize::new(0);
 // Only the relay request that opens a pair is a framed message of ours; pairing lifts this
 // for a leg that stays framed.
 const MAX_RELAY_REQUEST_LEN: usize = 128 << 10;
@@ -166,7 +177,17 @@ fn check_params() {
     log::info!(
         "SINGLE_BANDWIDTH: {}Mb/s",
         SINGLE_BANDWIDTH.load(Ordering::SeqCst) as f64 / 1024. / 1024.
-    )
+    );
+    let tmp = crate::common::get_arg("RELAY_QUOTA_MB")
+        .parse::<f64>()
+        .unwrap_or(0.);
+    if tmp > 0. {
+        QUOTA_BYTES.store((tmp * 1024. * 1024.) as usize, Ordering::SeqCst);
+    }
+    log::info!(
+        "RELAY_QUOTA_MB: {}Mb",
+        QUOTA_BYTES.load(Ordering::SeqCst) as f64 / 1024. / 1024.
+    );
 }
 
 async fn check_cmd(cmd: &str, limiter: Limiter) -> String {
@@ -177,7 +198,7 @@ async fn check_cmd(cmd: &str, limiter: Limiter) -> String {
     match fds.next() {
         Some("h") => {
             res = format!(
-                "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
+                "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
                 "blacklist-add(ba) <ip>",
                 "blacklist-remove(br) <ip>",
                 "blacklist(b) <ip>",
@@ -189,7 +210,10 @@ async fn check_cmd(cmd: &str, limiter: Limiter) -> String {
                 "limit-speed(ls) [value(Mb/s)]",
                 "total-bandwidth(tb) [value(Mb/s)]",
                 "single-bandwidth(sb) [value(Mb/s)]",
-                "usage(u)"
+                "usage(u)",
+                "quota(q) [value(Mb)]",
+                "ip-usage(uip) [ip]",
+                "reset-usage(ru) <ip|all>"
             )
         }
         Some("blacklist-add" | "ba") => {
@@ -338,6 +362,44 @@ async fn check_cmd(cmd: &str, limiter: Limiter) -> String {
                 );
             }
         }
+        Some("quota" | "q") => {
+            if let Some(v) = fds.next() {
+                if let Ok(v) = v.parse::<f64>() {
+                    if v > 0. {
+                        QUOTA_BYTES.store((v * 1024. * 1024.) as usize, Ordering::SeqCst);
+                    } else {
+                        QUOTA_BYTES.store(0, Ordering::SeqCst);
+                    }
+                }
+            } else {
+                res = format!(
+                    "{}Mb\n",
+                    QUOTA_BYTES.load(Ordering::SeqCst) as f64 / 1024. / 1024.
+                );
+            }
+        }
+        Some("ip-usage" | "uip") => {
+            let arg = fds.next();
+            let tmp: Vec<(String, u64)> = IP_USAGE
+                .read()
+                .await
+                .iter()
+                .filter(|(ip, _)| arg.map(|a| a == ip.as_str()).unwrap_or(true))
+                .map(|(ip, total)| (ip.clone(), *total))
+                .collect();
+            for (ip, total) in tmp {
+                let _ = writeln!(res, "{}: {:.2}MB ({} bytes)", ip, total as f64 / 1024. / 1024., total);
+            }
+        }
+        Some("reset-usage" | "ru") => {
+            if let Some(ip) = fds.next() {
+                if ip == "all" {
+                    IP_USAGE.write().await.clear();
+                } else {
+                    IP_USAGE.write().await.remove(ip);
+                }
+            }
+        }
         _ => {}
     }
     res
@@ -421,6 +483,10 @@ async fn handle_connection(
         });
         return;
     }
+    if !CONN_RATE_LIMITER.allow(ip) {
+        log::warn!("Relay connection rate limit exceeded for {}", ip);
+        return;
+    }
     let ip = ip.to_string();
     let reported = addr.ip().to_string();
     let listed = |list: &HashSet<String>| list.contains(&ip) || list.contains(&reported);
@@ -495,6 +561,26 @@ async fn make_pair_(stream: impl StreamTrait, addr: SocketAddr, key: &str, limit
                     return;
                 }
                 if !rf.uuid.is_empty() {
+                    let quota = QUOTA_BYTES.load(Ordering::SeqCst) as u64;
+                    if quota > 0 {
+                        let ip_key = hbb_common::try_into_v4(addr).ip().to_string();
+                        let used = IP_USAGE
+                            .read()
+                            .await
+                            .get(&ip_key)
+                            .copied()
+                            .unwrap_or(0);
+                        if used >= quota {
+                            log::warn!(
+                                "Relay quota exceeded for {} ({} >= {} bytes), refusing {}",
+                                ip_key,
+                                used,
+                                quota,
+                                addr
+                            );
+                            return;
+                        }
+                    }
                     let mut peers = PEERS.lock().await;
                     if let Some((_, mut peer)) = peers.remove(&rf.uuid) {
                         drop(peers);
@@ -553,6 +639,7 @@ async fn relay(
     let mut tm = std::time::Instant::now();
     let mut elapsed = 0;
     let mut total = 0;
+    let mut last_total = 0usize;
     let mut total_s = 0;
     let mut highest_s = 0;
     let mut downgrade: bool = false;
@@ -628,6 +715,25 @@ async fn relay(
                 id.clone(),
                 (elapsed as _, total as _, highest_s as _, speed as _),
             );
+            let delta = (total - last_total) as u64;
+            last_total = total;
+            if delta > 0 {
+                let mut ip_usage = IP_USAGE.write().await;
+                let used = ip_usage.entry(unmapped.clone()).or_insert(0);
+                *used = used.saturating_add(delta);
+                let used_now = *used;
+                drop(ip_usage);
+                let quota = QUOTA_BYTES.load(Ordering::SeqCst) as u64;
+                if quota > 0 && used_now >= quota {
+                    log::info!(
+                        "Relay quota exceeded for {} ({} >= {} bytes), closing relay",
+                        unmapped,
+                        used_now,
+                        quota
+                    );
+                    break;
+                }
+            }
             total_s = 0;
             if elapsed > DOWNGRADE_START_CHECK.load(Ordering::SeqCst)
                 && !downgrade

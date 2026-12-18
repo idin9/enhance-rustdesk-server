@@ -8,7 +8,13 @@ use hbb_common::{
     ResultType,
 };
 use serde_derive::{Deserialize, Serialize};
-use std::{collections::HashMap, collections::HashSet, net::SocketAddr, sync::Arc, time::Instant};
+use std::{
+    collections::HashMap,
+    collections::HashSet,
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+    time::Instant,
+};
 
 type IpBlockMap = HashMap<String, ((u32, Instant), (HashSet<String>, Instant))>;
 type UserStatusMap = HashMap<Vec<u8>, Arc<(Option<Vec<u8>>, bool)>>;
@@ -21,6 +27,7 @@ lazy_static::lazy_static! {
 pub const IP_CHANGE_DUR: u64 = 180;
 pub const IP_CHANGE_DUR_X2: u64 = IP_CHANGE_DUR * 2;
 pub const DAY_SECONDS: u64 = 3600 * 24;
+pub(crate) const REG_TIMEOUT_SECS: i64 = 30; // matches RendezvousServer::REG_TIMEOUT (30_000 ms)
 pub const IP_BLOCK_DUR: u64 = 60;
 // Same bound as the Pro server: a longer id is not a normal RustDesk id or hostname,
 // and every peer entry and punch-request record keeps its own copy.
@@ -180,4 +187,35 @@ impl PeerMap {
     pub(crate) async fn is_in_memory(&self, id: &str) -> bool {
         self.map.read().await.contains_key(id)
     }
+
+    /// Snapshot of every peer currently held in memory, for the admin API.
+    pub(crate) async fn list_peers(&self) -> Vec<PeerSummary> {
+        let map = self.map.read().await;
+        let mut out = Vec::with_capacity(map.len());
+        for (id, peer) in map.iter() {
+            let p = peer.read().await;
+            let ip = p.info.ip.clone();
+            let ip: IpAddr = match ip.parse() {
+                Ok(a) => a,
+                Err(_) => p.socket_addr.ip(),
+            };
+            let elapsed = p.last_reg_time.elapsed().as_secs() as i64;
+            out.push(PeerSummary {
+                id: id.clone(),
+                ip: ip.to_string(),
+                online: elapsed < REG_TIMEOUT_SECS,
+                last_seen_seconds_ago: elapsed,
+            });
+        }
+        out
+    }
+}
+
+/// Read-only view of a peer for the admin web UI.
+#[derive(Clone, Serialize)]
+pub(crate) struct PeerSummary {
+    pub id: String,
+    pub ip: String,
+    pub online: bool,
+    pub last_seen_seconds_ago: i64,
 }

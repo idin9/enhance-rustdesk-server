@@ -62,6 +62,25 @@ const CHECK_RELAY_TIMEOUT: u64 = 3_000;
 static ALWAYS_USE_RELAY: AtomicBool = AtomicBool::new(false);
 const MAX_RELAY_UUID_LEN: usize = 128;
 
+pub(crate) fn admin_always_use_relay() -> bool {
+    ALWAYS_USE_RELAY.load(Ordering::SeqCst)
+}
+
+pub(crate) fn admin_set_always_use_relay(value: bool) {
+    ALWAYS_USE_RELAY.store(value, Ordering::SeqCst);
+}
+
+// A per-IP cap on new rendezvous connections per window; 0 disables it.
+static CONN_RATE_LIMITER: Lazy<IpRateLimiter> = Lazy::new(|| {
+    let limit = get_arg_or("CONN_RATE_LIMIT", "120".to_owned())
+        .parse::<usize>()
+        .unwrap_or(120);
+    let window = get_arg_or("CONN_RATE_WINDOW_SECS", "60".to_owned())
+        .parse::<u64>()
+        .unwrap_or(60);
+    IpRateLimiter::new(limit, window)
+});
+
 // The peer sends this uuid to whatever relay_server names, so keep control bytes out of it.
 fn validate_relay_uuid(value: &str) -> Result<(), &'static str> {
     if value.is_empty()
@@ -225,6 +244,26 @@ impl RendezvousServer {
         log::info!("local-ip: {:?}", rs.inner.local_ip);
         std::env::set_var("PORT_FOR_API", port.to_string());
         rs.parse_relay_servers(&get_arg("relay-servers"));
+        let admin_port: Option<u16> = get_arg("ADMIN_PORT").parse().ok();
+        let admin_key = get_arg("ADMIN_API_KEY");
+        if let Some(port) = admin_port {
+            if admin_key.is_empty() {
+                log::warn!("ADMIN_PORT set but ADMIN_API_KEY is empty; admin API disabled");
+            } else {
+                let pm = rs.pm.clone();
+                let relay_servers = rs.relay_servers.clone();
+                tokio::spawn(async move {
+                    let state = crate::admin::AdminState {
+                        pm,
+                        api_key: admin_key,
+                        relay_servers,
+                    };
+                    if let Err(err) = crate::admin::start(port, state).await {
+                        log::error!("admin server: {err}");
+                    }
+                });
+            }
+        }
         let mut listener = create_tcp_listener(bind_addr, port).await?;
         let mut listener2 = create_tcp_listener(bind_addr, nat_port).await?;
         let mut listener3 = create_tcp_listener(bind_addr, ws_port).await?;
@@ -309,10 +348,33 @@ impl RendezvousServer {
             }
         };
         let listen_signal = listen_signal();
-        tokio::select!(
-            res = main_task => res,
-            res = listen_signal => res,
-        )
+        let watchdog_secs: u64 = get_arg_or("WATCHDOG_TIMEOUT_SECS", "60".to_owned())
+            .parse()
+            .unwrap_or(60);
+        if watchdog_secs > 0 {
+            let watchdog = async move {
+                let mut interval = interval(Duration::from_secs(watchdog_secs));
+                loop {
+                    interval.tick().await;
+                    if crate::common::watchdog_is_stale(watchdog_secs) {
+                        log::error!(
+                            "watchdog: no IO-loop progress for {watchdog_secs}s, exiting for restart"
+                        );
+                        std::process::exit(1);
+                    }
+                }
+            };
+            tokio::select!(
+                res = main_task => res,
+                res = listen_signal => res,
+                res = watchdog => res,
+            )
+        } else {
+            tokio::select!(
+                res = main_task => res,
+                res = listen_signal => res,
+            )
+        }
     }
 
     async fn io_loop(
@@ -327,6 +389,7 @@ impl RendezvousServer {
     ) -> LoopFailure {
         let mut timer_check_relay = interval(Duration::from_millis(CHECK_RELAY_TIMEOUT));
         loop {
+            watchdog_touch();
             tokio::select! {
                 _ = timer_check_relay.tick() => {
                     if self.relay_servers0.len() > 1 {
@@ -1218,6 +1281,10 @@ impl RendezvousServer {
             });
             return;
         }
+        if !CONN_RATE_LIMITER.allow(ip) {
+            log::warn!("Connection rate limit exceeded for {}", ip);
+            return;
+        }
         let mut stream = FramedStream::from(stream, addr);
         stream.codec_mut().set_max_packet_length(*MAX_MESSAGE);
         tokio::spawn(async move {
@@ -1244,6 +1311,11 @@ impl RendezvousServer {
     }
 
     async fn handle_listener(&self, stream: TcpStream, addr: SocketAddr, key: &str, ws: bool) {
+        let ip = try_into_v4(addr).ip();
+        if !ip.is_loopback() && !CONN_RATE_LIMITER.allow(ip) {
+            log::warn!("Connection rate limit exceeded for {}", ip);
+            return;
+        }
         log::debug!("Tcp connection from {:?}, ws: {}", addr, ws);
         let mut rs = self.clone();
         let key = key.to_owned();

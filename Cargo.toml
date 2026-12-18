@@ -31,6 +31,12 @@ whoami = "1.2"
 base64 = "0.13"
 axum = { version = "0.5", features = ["headers"] }
 sqlx = { version = "0.6", features = [ "runtime-tokio-rustls", "sqlite", "macros", "chrono", "json" ] }
+# TLS for the admin management API (ADMIN_TLS_CERT / ADMIN_TLS_KEY). All are
+# already resolved in Cargo.lock transitively via reqwest's rustls backend.
+rustls = "0.20"
+tokio-rustls = "0.23"
+rustls-pemfile = "1.0"
+hyper = { version = "0.14", features = ["server", "tcp", "http1"] }
 deadpool = "0.8"
 async-trait = "0.1"
 async-speed-limit = { git = "https://github.com/open-trade/async-speed-limit" }

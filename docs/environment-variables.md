@@ -39,6 +39,13 @@ in the inherited process environment.
 | Variable | CLI flag | Default | Description |
 |---|---|---|---|
 | `KEY` | `-k`, `--key` | `-` | Public key clients must use, a base64 secret key, or `-` / `_` to load or generate a key pair (`id_ed25519`, `id_ed25519.pub`). `-` and `_` have the same behavior, so explicitly passing `-k _` to `hbbs` is unnecessary. An explicitly empty value disables key validation; see [Keys](#keys-and-encryption). |
+| `ADMIN_PORT` 🅴 | *(none)* | *(disabled)* | When set to a port number (e.g. `21120`), `hbbs` also serves an authenticated web management API on that port. Requires `ADMIN_API_KEY`; without it the API is disabled. See [Web management API](#web-management-api). |
+| `ADMIN_API_KEY` 🅴 | *(none)* | *(empty)* | Bearer token required on every request to the web management API (`Authorization: Bearer <key>`). Must be set when `ADMIN_PORT` is used; otherwise the API stays disabled. |
+| `ADMIN_BIND` 🅴 | *(none)* | `127.0.0.1` | Local address the admin API binds to. Defaults to localhost so the API is not network-reachable; set to `0.0.0.0` (or a specific interface) to expose it deliberately. |
+| `ADMIN_TLS_CERT` / `ADMIN_TLS_KEY` 🅴 | *(none)* | *(none)* | Paths to a PEM certificate and PKCS#8 private key. When both are set, the admin API serves HTTPS instead of HTTP. |
+| `CONN_RATE_LIMIT` 🅴 | *(none)* | `120` | Maximum new TCP/WS connections accepted from one IP per `CONN_RATE_WINDOW_SECS`; excess connections are dropped. `0` disables rate limiting. Applies to non-loopback clients. |
+| `CONN_RATE_WINDOW_SECS` 🅴 | *(none)* | `60` | Sliding window, in seconds, for `CONN_RATE_LIMIT`. |
+| `WATCHDOG_TIMEOUT_SECS` 🅴 | *(none)* | `60` | Seconds without IO-loop progress before `hbbs` exits so its supervisor (systemd `Restart=always`, docker `restart`, s6) can restart it. Set to `0` to disable the watchdog. |
 | `BIND` | `-b`, `--bind` | all interfaces | **Available since 1.1.17.** Local IPv4 or IPv6 address on which all `hbbs` TCP, UDP, and WebSocket listeners bind. This does not change the addresses advertised to clients. Supported by `--config`, `.env`, and the inherited environment. |
 | `PORT` | `-p`, `--port` | `21116` | Main TCP/UDP listening port. `hbbs` also binds `PORT-1` (NAT type test) and `PORT+2` (WebSocket). |
 | `RELAY-SERVERS` | `-r`, `--relay-servers` | *(empty)* | Optional relay server override handed to clients, as comma-separated `host` or `host:port` values. Leave empty when `hbbr` uses the same address as `hbbs` and the standard port `21117`; clients derive it automatically. Set this only when the relay uses a different IP/hostname or a non-standard port. |
@@ -65,6 +72,9 @@ in the inherited process environment.
 | `KEY` | `-k`, `--key` | *(empty)* | The empty default intentionally disables relay key validation, avoiding key-pair setup and mismatch failures. To enable relay key validation, use the same non-empty key as `hbbs`; `-` / `_` have the same behavior and load or generate a key pair. An empty key allows clients without a matching key to use the relay, so choose this tradeoff deliberately on an exposed server. |
 | `BIND` | `-b`, `--bind` | all interfaces | **Available since 1.1.17.** Local IPv4 or IPv6 address on which the relay TCP and WebSocket listeners bind. Supported by `.env` and the inherited environment; `hbbr` does not support `--config`. |
 | `PORT` | `-p`, `--port` | `21117` | Relay listening port. `hbbr` also binds `PORT+2` for WebSocket relay. **Note:** when set via the `PORT` env var (not `-p`), `hbbr` listens on `PORT + 1`, so a shared `PORT=21116` makes `hbbs`=21116 and `hbbr`=21117. |
+| `RELAY_QUOTA_MB` 🅴 | *(none)* | `0` (unlimited) | Per-IP cumulative relayed-data quota in MB. Once an IP's cumulative usage reaches the quota, new relay requests from that IP are refused and active relays are closed; usage persists in memory until `reset-usage` / restart. |
+| `CONN_RATE_LIMIT` 🅴 | *(none)* | `120` | Maximum new relay connections accepted from one IP per `CONN_RATE_WINDOW_SECS`; excess connections are dropped. `0` disables rate limiting. |
+| `CONN_RATE_WINDOW_SECS` 🅴 | *(none)* | `60` | Sliding window, in seconds, for `CONN_RATE_LIMIT`. |
 
 ### Relay bandwidth / QoS
 
@@ -117,7 +127,74 @@ printf 'h' | nc 127.0.0.1 21117
 
 Use the corresponding configured ports if you changed `PORT`.
 
+The `hbbr` console also exposes AAA/quota commands:
+
+```bash
+# Show current per-IP quota in MB, or set it at runtime (0 = unlimited).
+printf 'quota' | nc 127.0.0.1 21117
+printf 'quota 500' | nc 127.0.0.1 21117
+
+# Show cumulative relayed bytes per IP, and reset one or all counters.
+printf 'ip-usage' | nc 127.0.0.1 21117
+printf 'reset-usage 203.0.113.7' | nc 127.0.0.1 21117
+printf 'reset-usage all' | nc 127.0.0.1 21117
+```
+
 ---
+
+## Web management API
+
+When `ADMIN_PORT` and `ADMIN_API_KEY` are set, `hbbs` exposes a small read/write
+management HTTP API on the configured port. Every request must carry:
+
+```
+Authorization: Bearer <ADMIN_API_KEY>
+```
+
+### Endpoints
+
+| Method | Path | Purpose |
+|--------|------|---------|
+| `GET` | `/api/peers` | List all peers currently in memory (id, IP, online state, seconds since last registration). |
+| `GET` | `/api/peers/:id` | Show one peer by id (`404` when unknown). |
+| `GET` | `/api/config` | Return configured relay servers and the `always-use-relay` flag. |
+| `POST` | `/api/config/always-use-relay` | JSON body `{"enabled": true|false}` to force all sessions through the relay at runtime. |
+
+Example:
+
+```bash
+# Start hbbs with the management API on port 21120.
+ADMIN_PORT=21120 ADMIN_API_KEY=supersecret hbbs
+
+# List peers.
+curl -H 'Authorization: Bearer supersecret' http://127.0.0.1:21120/api/peers
+
+# Force every session through the relay.
+curl -X POST -H 'Authorization: Bearer supersecret' \
+  -H 'Content-Type: application/json' \
+  -d '{"enabled": true}' http://127.0.0.1:21120/api/config/always-use-relay
+```
+
+### Binding and TLS
+
+By default the API binds to `127.0.0.1` (localhost only), so it is not reachable
+from the network. To expose it, set `ADMIN_BIND` to a specific interface or
+`0.0.0.0`, and enable TLS by pointing `ADMIN_TLS_CERT` and `ADMIN_TLS_KEY` at a
+PEM certificate (with its chain) and PKCS#8 private key:
+
+```bash
+ADMIN_PORT=21120 ADMIN_API_KEY=supersecret ADMIN_BIND=0.0.0.0 \
+  ADMIN_TLS_CERT=/etc/rustdesk/admin.crt \
+  ADMIN_TLS_KEY=/etc/rustdesk/admin.key \
+  hbbs
+```
+
+With `ADMIN_TLS_CERT`/`ADMIN_TLS_KEY` set the API serves HTTPS; otherwise it
+serves plain HTTP and logs a warning. When binding beyond localhost without
+built-in TLS, place it behind a reverse proxy that terminates TLS — the token is
+a bearer credential sent in the clear over HTTP.
+
+Only `hbbs` runs this API; `hbbr` does not.
 
 ## Database
 

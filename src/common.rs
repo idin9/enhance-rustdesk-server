@@ -5,12 +5,15 @@ use hbb_common::{
 use ini::Ini;
 use sodiumoxide::crypto::sign;
 use std::{
+    collections::{HashMap, VecDeque},
     fs,
     io::prelude::*,
     io::Read,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
-    time::{Instant, SystemTime},
+    sync::atomic::{AtomicU64, Ordering},
+    sync::Mutex,
+    time::{Duration, Instant, SystemTime},
 };
 
 pub fn parse_bind_address(value: &str) -> Result<Option<IpAddr>> {
@@ -193,6 +196,76 @@ pub fn now() -> u64 {
         .duration_since(SystemTime::UNIX_EPOCH)
         .map(|x| x.as_secs())
         .unwrap_or_default()
+}
+
+/// Last time the main IO loop made progress, in epoch seconds.
+/// Updated by `watchdog_touch()` each loop iteration; the watchdog task
+/// exits the process when it grows stale so an external supervisor
+/// (systemd `Restart=always`, docker `restart`, s6) can restart the server.
+pub static WATCHDOG_LAST_ACTIVITY: AtomicU64 = AtomicU64::new(0);
+
+/// Mark the IO loop as alive. Call once per loop iteration.
+pub fn watchdog_touch() {
+    WATCHDOG_LAST_ACTIVITY.store(now(), Ordering::SeqCst);
+}
+
+/// Returns true when no IO-loop progress has been observed for `secs` seconds.
+/// Returns false while the server is still starting up (activity == 0).
+pub fn watchdog_is_stale(secs: u64) -> bool {
+    let last = WATCHDOG_LAST_ACTIVITY.load(Ordering::SeqCst);
+    if last == 0 {
+        return false;
+    }
+    now().saturating_sub(last) > secs
+}
+
+/// Per-IP sliding-window rate limiter used to reject connection floods and
+/// abusive clients beyond the existing hardcoded IP blocker / blocklist.
+pub struct IpRateLimiter {
+    limit: usize,
+    window: Duration,
+    hits: Mutex<HashMap<IpAddr, VecDeque<Instant>>>,
+}
+
+impl IpRateLimiter {
+    pub fn new(limit: usize, window_secs: u64) -> Self {
+        Self {
+            limit,
+            window: Duration::from_secs(window_secs),
+            hits: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Returns true if `ip` is under the limit for the current window and records
+    /// this attempt. `limit == 0` disables limiting.
+    pub fn allow(&self, ip: IpAddr) -> bool {
+        if self.limit == 0 {
+            return true;
+        }
+        let now = Instant::now();
+        let mut map = match self.hits.lock() {
+            Ok(guard) => guard,
+            Err(poison) => poison.into_inner(),
+        };
+        // Opportunistically bound the map so one-off IPs do not grow forever.
+        if map.len() > 10_000 {
+            let window = self.window;
+            map.retain(|_, q| q.back().map(|t| now.duration_since(*t) <= window).unwrap_or(false));
+        }
+        let q = map.entry(ip).or_default();
+        while let Some(front) = q.front() {
+            if now.duration_since(*front) > self.window {
+                q.pop_front();
+            } else {
+                break;
+            }
+        }
+        if q.len() >= self.limit {
+            return false;
+        }
+        q.push_back(now);
+        true
+    }
 }
 
 #[cfg(unix)]

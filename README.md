@@ -1,5 +1,7 @@
 # RustDesk Server Program
 
+**ภาษาไทย:** [คู่มือติดตั้งและคู่มือผู้ดูแลระบบ (Installation & Admin Manual)](README.th.md)
+
 [![build](https://github.com/rustdesk/rustdesk-server/actions/workflows/build.yaml/badge.svg)](https://github.com/rustdesk/rustdesk-server/actions/workflows/build.yaml)
 
 [**Download**](https://github.com/rustdesk/rustdesk-server/releases)

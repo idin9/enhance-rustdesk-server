@@ -4,6 +4,7 @@ Self-hosted **RustDesk ID/Rendezvous (`hbbs`)** and **Relay (`hbbr`)** servers w
 administrator features added on top of the upstream open-source server:
 
 - **Web Management API** — inspect peers/connections and change runtime settings over HTTP/HTTPS
+- **Web Admin Console** — built-in single-page UI at `/` (peer table, search, totals, auto-refresh, relay toggle)
 - **Security** — Bearer token (`ADMIN_API_KEY`), built-in TLS (`ADMIN_TLS_CERT`/`ADMIN_TLS_KEY`), localhost-by-default bind
 - **Self-healing** — IO-loop watchdog that exits on stalls so a supervisor (systemd/Docker/s6) restarts the server
 - **AAA / Quota** — per-IP relayed-data accounting (`ip-usage`) and enforcement (`RELAY_QUOTA_MB`)
@@ -25,6 +26,7 @@ Full reference for every option (English): [docs/environment-variables.md](docs/
 3. [Basic Configuration](#basic-configuration)
 4. [Admin Manual](#admin-manual)
    - [Web Management API](#web-management-api)
+   - [Web Admin Console](#web-admin-console)
    - [Admin API Security (TLS)](#admin-api-security-tls)
    - [Runtime Console](#runtime-console)
    - [Blocklist / Blacklist](#blocklist--blacklist)
@@ -272,6 +274,23 @@ curl -X POST -H 'Authorization: Bearer supersecret' \
 - Default: `127.0.0.1` (safe, not exposed to the network)
 - To expose it, set `ADMIN_BIND` (e.g. `0.0.0.0` or a specific interface IP)
 - Always enable TLS when exposing it, or put it behind a TLS-terminating reverse proxy
+
+### Web Admin Console
+
+`hbbs` also serves an embedded single-page admin console at `/` and `/index.html`
+(same origin as the API, so no CORS is needed). Open
+`http://127.0.0.1:21120/` (or `https://<host>:21120/` when TLS is enabled),
+enter `ADMIN_API_KEY`, and the console shows:
+
+- Peer table with online badge and last-seen age
+- Search by peer ID or IP
+- Totals (all peers, online, last update)
+- Auto-refresh every 10 seconds
+- `always-use-relay` toggle and the relay-server list
+
+The key is kept only in the browser's `localStorage` (never embedded in the page)
+and is cleared when you log out. The `/api/*` routes still require the same
+`Authorization: Bearer <key>` header.
 
 ### Admin API Security (TLS)
 

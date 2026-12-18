@@ -4,6 +4,7 @@
 และ **Relay (`hbbr`)** พร้อมฟีเจอร์สำหรับผู้ดูแลระบบที่เพิ่มเข้ามา:
 
 - **Web Management API** — ดูข้อมูล peer/connection และปรับค่าระบบผ่าน HTTP/HTTPS
+- **Web Admin Console** — หน้าเว็บผู้ดูแลระบบแบบ single-page ที่ `/` (ตาราง peer, ค้นหา, สรุปจำนวน, รีเฟรชอัตโนมัติ, สลับ always-use-relay)
 - **ความปลอดภัย** — Bearer Token (`ADMIN_API_KEY`), TLS ในตัว (`ADMIN_TLS_CERT`/`ADMIN_TLS_KEY`) และผูกค่าเริ่มต้นไว้ที่ `127.0.0.1`
 - **Self-healing** — Watchdog ตรวจสอบว่า I/O loop ยังทำงาน ถ้าหยุดจะจบโปรเซสเพื่อให้ supervisor (systemd/docker/s6) รีสตาร์ท
 - **AAA / Quota** — นับปริมาณข้อมูลที่ relay ต่อ IP และกำหนดโควตา (`RELAY_QUOTA_MB`)
@@ -23,6 +24,7 @@
 3. [การตั้งค่าพื้นฐาน](#การตั้งค่าพื้นฐาน)
 4. [คู่มือผู้ดูแลระบบ (Admin Manual)](#คู่มือผู้ดูแลระบบ-admin-manual)
    - [Web Management API](#web-management-api)
+   - [Web Admin Console](#web-admin-console)
    - [ความปลอดภัยของ Admin API (TLS)](#ความปลอดภัยของ-admin-api-tls)
    - [Runtime Console](#runtime-console)
    - [Blocklist / Blacklist](#blocklist--blacklist)
@@ -274,6 +276,22 @@ curl -X POST -H 'Authorization: Bearer supersecret' \
 - ค่าเริ่มต้น: `127.0.0.1` (ปลอดภัย ไม่เปิดสู่เครือข่าย)
 - ต้องการเปิดจากภายนอก ให้กำหนด `ADMIN_BIND` เช่น `0.0.0.0` หรือ IP ของอินเทอร์เฟซที่ต้องการ
 - **แนะนำ** ให้เปิด TLS ทุกครั้งเมื่อเปิดสู่เครือข่ายภายนอก (ดูหัวข้อถัดไป) หรือวางหลัง reverse proxy ที่ทำ TLS
+
+### Web Admin Console
+
+`hbbs` มีหน้าเว็บผู้ดูแลระบบแบบ single-page ฝังในตัวที่ `/` และ `/index.html`
+(origin เดียวกับ API จึงไม่ต้องตั้ง CORS) เปิด `http://127.0.0.1:21120/`
+(หรือ `https://<host>:21120/` เมื่อเปิด TLS) แล้วกรอก `ADMIN_API_KEY` หน้าเว็บจะแสดง:
+
+- ตาราง peer พร้อมป้ายสถานะออนไลน์และเวลาที่เห็นล่าสุด
+- ค้นหา peer ตาม ID หรือ IP
+- สรุปจำนวน (peers ทั้งหมด, ออนไลน์, เวลาอัปเดตล่าสุด)
+- รีเฟรชอัตโนมัติทุก 10 วินาที
+- สวิตช์ `always-use-relay` และรายการ relay servers
+
+คีย์จะถูกเก็บไว้ใน `localStorage` ของเบราว์เซอร์เท่านั้น (ไม่ฝังในหน้าเว็บ)
+และจะถูกล้างเมื่อออกจากระบบ โดยเส้นทาง `/api/*` ยังคงต้องใช้ header
+`Authorization: Bearer <key>` เหมือนเดิม
 
 ### ความปลอดภัยของ Admin API (TLS)
 

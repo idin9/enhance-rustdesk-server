@@ -26,6 +26,7 @@ pub(crate) struct AdminState {
     pub pm: PeerMap,
     pub api_key: String,
     pub relay_servers: Arc<Vec<String>>,
+    pub relay_admin_url: String,
 }
 
 pub(crate) async fn start(port: u16, state: AdminState) -> std::io::Result<()> {
@@ -50,6 +51,8 @@ pub(crate) async fn start(port: u16, state: AdminState) -> std::io::Result<()> {
             .route("/index.html", get(index))
             .route("/api/peers", get(list_peers))
             .route("/api/peers/:id", get(get_peer))
+            .route("/api/sessions", get(list_sessions))
+            .route("/api/sessions/:uuid/terminate", post(terminate_session))
             .route("/api/config", get(get_config))
             .route(
                 "/api/config/always-use-relay",
@@ -185,6 +188,75 @@ async fn get_peer(
     }))
 }
 
+fn valid_session_uuid(uuid: &str) -> bool {
+    !uuid.is_empty()
+        && uuid.len() <= 128
+        && uuid
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+async fn list_sessions(
+    TypedHeader(Authorization(bearer)): TypedHeader<Authorization<Bearer>>,
+    Extension(state): Extension<AdminState>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    check_auth(bearer.token(), &state.api_key)?;
+    let client = reqwest::Client::builder()
+        .build()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let url = format!(
+        "{}/api/sessions",
+        state.relay_admin_url.trim_end_matches('/')
+    );
+    let res = client
+        .get(url)
+        .bearer_auth(&state.api_key)
+        .send()
+        .await
+        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+    if !res.status().is_success() {
+        return Err(StatusCode::BAD_GATEWAY);
+    }
+    let body = res
+        .json::<serde_json::Value>()
+        .await
+        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+    Ok(Json(body))
+}
+
+async fn terminate_session(
+    TypedHeader(Authorization(bearer)): TypedHeader<Authorization<Bearer>>,
+    Extension(state): Extension<AdminState>,
+    Path(uuid): Path<String>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    check_auth(bearer.token(), &state.api_key)?;
+    if !valid_session_uuid(&uuid) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let client = reqwest::Client::builder()
+        .build()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let url = format!(
+        "{}/api/sessions/{}/terminate",
+        state.relay_admin_url.trim_end_matches('/'),
+        uuid
+    );
+    let res = client
+        .post(url)
+        .bearer_auth(&state.api_key)
+        .send()
+        .await
+        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+    match res.status().as_u16() {
+        200..=299 => Ok(Json(serde_json::json!({
+            "terminated": true,
+            "uuid": uuid
+        }))),
+        404 => Err(StatusCode::NOT_FOUND),
+        _ => Err(StatusCode::BAD_GATEWAY),
+    }
+}
+
 #[derive(serde::Serialize)]
 struct ConfigView {
     relay_servers: Vec<String>,
@@ -291,6 +363,7 @@ code{background:#eef1f6;padding:1px 5px;border-radius:4px}
         <div class="stats">
           <div class="stat"><span class="muted">Peers ทั้งหมด</span><b id="statTotal">-</b></div>
           <div class="stat"><span class="muted">ออนไลน์</span><b id="statOnline">-</b></div>
+          <div class="stat"><span class="muted">Sessions</span><b id="statSessions">-</b></div>
           <div class="stat"><span class="muted">อัปเดต</span><b id="statTime">-</b></div>
         </div>
         <div class="row">
@@ -314,6 +387,15 @@ code{background:#eef1f6;padding:1px 5px;border-radius:4px}
     </div>
 
     <div class="card">
+      <h2>Sessions (Relay)</h2>
+      <table>
+        <thead><tr><th>UUID</th><th>Peer A</th><th>Peer B</th><th>ระยะเวลา</th><th>ข้อมูล</th><th></th></tr></thead>
+        <tbody id="sessionRows"><tr><td colspan="6" class="muted">กำลังโหลด...</td></tr></tbody>
+      </table>
+      <div class="err" id="sessErr"></div>
+    </div>
+
+    <div class="card">
       <h2>Peers</h2>
       <table>
         <thead><tr><th>ID</th><th>IP</th><th>สถานะ</th><th>เห็นล่าสุด</th></tr></thead>
@@ -324,7 +406,7 @@ code{background:#eef1f6;padding:1px 5px;border-radius:4px}
   </section>
 </main>
 
-<footer>Enhanced RustDesk Server (IDIN9) &middot; REST API: <code>/api/peers</code>, <code>/api/config</code></footer>
+<footer>Enhanced RustDesk Server (IDIN9) &middot; REST API: <code>/api/peers</code>, <code>/api/sessions</code>, <code>/api/config</code></footer>
 
 <script>
 "use strict";
@@ -339,6 +421,24 @@ function human(sec){
   if (sec < 3600) return Math.round(sec/60) + " นาทีที่แล้ว";
   if (sec < 86400) return Math.round(sec/3600) + " ชั่วโมงที่แล้ว";
   return Math.round(sec/86400) + " วันที่แล้ว";
+}
+function fmtBytes(n){
+  n = Number(n) || 0;
+  if (n < 1024) return n + " B";
+  if (n < 1048576) return (n/1024).toFixed(1) + " KB";
+  if (n < 1073741824) return (n/1048576).toFixed(1) + " MB";
+  return (n/1073741824).toFixed(2) + " GB";
+}
+function fmtDuration(sec){
+  sec = Number(sec) || 0;
+  var h = Math.floor(sec/3600), m = Math.floor((sec%3600)/60), s = Math.floor(sec%60);
+  if (h) return h + "h " + m + "m";
+  if (m) return m + "m " + s + "s";
+  return s + "s";
+}
+function endpoint(id, addr){
+  return (id ? "<b>" + esc(id) + "</b><br>" : "") +
+    "<span class=\"muted\">" + esc(addr) + "</span>";
 }
 async function api(path, opts){
   opts = opts || {};
@@ -373,12 +473,35 @@ async function loadPeers(){
            "</td><td class=\"muted\">" + human(p.last_seen_seconds_ago) + "</td></tr>";
   }).join("");
 }
+async function loadSessions(){
+  var sessions = await api("/api/sessions");
+  $("statSessions").textContent = sessions.length;
+  if (!sessions.length) {
+    $("sessionRows").innerHTML = "<tr><td colspan=\"6\" class=\"muted\">ไม่มี session ที่กำลังเชื่อมต่อ</td></tr>";
+    return;
+  }
+  $("sessionRows").innerHTML = sessions.map(function(s){
+    return "<tr><td><code title=\"" + esc(s.uuid) + "\">" + esc(String(s.uuid).slice(0, 8)) + "</code></td>" +
+      "<td>" + endpoint(s.id_a, s.client_a) + "</td>" +
+      "<td>" + endpoint(s.id_b, s.client_b) + "</td>" +
+      "<td class=\"muted\">" + fmtDuration(s.duration_secs) + "</td>" +
+      "<td class=\"muted\">" + fmtBytes(s.bytes) + "</td>" +
+      "<td><button class=\"ghost\" data-uuid=\"" + esc(s.uuid) + "\">ตัดการเชื่อมต่อ</button></td></tr>";
+  }).join("");
+}
 async function refresh(){
   try {
     await Promise.all([loadConfig(), loadPeers()]);
     $("appErr").textContent = "";
   } catch (e) {
     $("appErr").textContent = "โหลดข้อมูลไม่สำเร็จ: " + e.message;
+    if (String(e.message).indexOf("HTTP 400") >= 0 || String(e.message).indexOf("HTTP 401") >= 0) logout();
+  }
+  try {
+    await loadSessions();
+    $("sessErr").textContent = "";
+  } catch (e) {
+    $("sessErr").textContent = "โหลด sessions ไม่ได้ (ตรวจการตั้งค่า hbbr / ADMIN_RELAY_PORT): " + e.message;
     if (String(e.message).indexOf("HTTP 400") >= 0 || String(e.message).indexOf("HTTP 401") >= 0) logout();
   }
 }
@@ -414,6 +537,19 @@ $("key").addEventListener("keydown", function(e){ if (e.key === "Enter") login()
 $("refreshBtn").addEventListener("click", refresh);
 $("logoutBtn").addEventListener("click", logout);
 $("search").addEventListener("input", function(){ loadPeers().catch(function(){}); });
+$("sessionRows").addEventListener("click", async function(e){
+  var btn = e.target && e.target.closest ? e.target.closest("button[data-uuid]") : null;
+  if (!btn) return;
+  var uuid = btn.getAttribute("data-uuid");
+  if (!confirm("ตัดการเชื่อมต่อ session นี้?")) return;
+  $("sessErr").textContent = "";
+  try {
+    await api("/api/sessions/" + encodeURIComponent(uuid) + "/terminate", {method: "POST"});
+    await loadSessions();
+  } catch (err) {
+    $("sessErr").textContent = "ตัดการเชื่อมต่อไม่สำเร็จ: " + err.message;
+  }
+});
 $("relayToggle").addEventListener("change", async function(e){
   var on = e.target.checked;
   $("cfgErr").textContent = "";

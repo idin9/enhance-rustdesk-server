@@ -14,7 +14,7 @@ use hbb_common::{
         self,
         io::{AsyncReadExt, AsyncWriteExt},
         net::{TcpListener, TcpStream},
-        sync::{Mutex, RwLock},
+        sync::{watch, Mutex, RwLock},
         time::{interval, Duration},
     },
     ResultType,
@@ -25,15 +25,43 @@ use std::{
     io::prelude::*,
     io::Error,
     net::{IpAddr, SocketAddr},
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
     sync::Arc,
 };
 
 type Usage = (usize, usize, usize, usize);
-type WaitingPeer = (Arc<()>, Box<dyn StreamTrait>);
+// Waiting leg holds the peer's generation guard, stream, and the RequestRelay identity.
+type WaitingPeer = (Arc<()>, Box<dyn StreamTrait>, SocketAddr, String);
+
+/// An active paired relay connection. `client_a` is the first leg that waited in
+/// `PEERS`, `client_b` is the second leg that completed the pair.
+struct RelaySessionHandle {
+    uuid: String,
+    id_a: String,
+    id_b: String,
+    client_a: SocketAddr,
+    client_b: SocketAddr,
+    started_at: u64,
+    bytes: Arc<AtomicU64>,
+    cancel: watch::Sender<bool>,
+}
+
+/// Serialized view of an active relay session for the admin API.
+#[derive(serde::Serialize)]
+pub(crate) struct RelaySessionView {
+    pub uuid: String,
+    pub id_a: String,
+    pub id_b: String,
+    pub client_a: String,
+    pub client_b: String,
+    pub started_at: u64,
+    pub duration_secs: u64,
+    pub bytes: u64,
+}
 
 lazy_static::lazy_static! {
     static ref PEERS: Mutex<HashMap<String, WaitingPeer>> = Default::default();
+    static ref SESSIONS: RwLock<HashMap<String, Arc<RelaySessionHandle>>> = Default::default();
     static ref USAGE: RwLock<HashMap<String, Usage>> = Default::default();
     static ref BLACKLIST: RwLock<HashSet<String>> = Default::default();
     static ref BLOCKLIST: RwLock<HashSet<String>> = Default::default();
@@ -103,6 +131,25 @@ pub async fn start_with_bind(
         BLOCKLIST_FILE,
         BLOCKLIST.read().await.len()
     );
+    let admin_port = crate::common::get_arg_opt("ADMIN_PORT")
+        .and_then(|v| v.parse::<u16>().ok());
+    let relay_admin_port = crate::common::get_arg_opt("ADMIN_RELAY_PORT")
+        .and_then(|v| v.parse::<u16>().ok())
+        .or_else(|| admin_port.map(|p| p.saturating_add(1)));
+    let admin_key = crate::common::get_arg("ADMIN_API_KEY");
+    if let Some(relay_admin_port) = relay_admin_port {
+        if admin_key.is_empty() {
+            log::warn!("ADMIN_RELAY_PORT set but ADMIN_API_KEY is empty; relay admin API disabled");
+        } else {
+            tokio::spawn(async move {
+                if let Err(err) =
+                    crate::relay_admin::start(relay_admin_port, admin_key).await
+                {
+                    log::error!("relay admin server: {err}");
+                }
+            });
+        }
+    }
     let port: u16 = port.parse()?;
     log::info!("Listening on tcp :{}", port);
     let port2 = port + 2;
@@ -582,7 +629,7 @@ async fn make_pair_(stream: impl StreamTrait, addr: SocketAddr, key: &str, limit
                         }
                     }
                     let mut peers = PEERS.lock().await;
-                    if let Some((_, mut peer)) = peers.remove(&rf.uuid) {
+                    if let Some((_, mut peer, peer_addr, peer_id)) = peers.remove(&rf.uuid) {
                         drop(peers);
                         log::info!("Relayrequest {} from {} got paired", rf.uuid, addr);
                         let id = format!("{}:{}", addr.ip(), addr.port());
@@ -596,17 +643,45 @@ async fn make_pair_(stream: impl StreamTrait, addr: SocketAddr, key: &str, limit
                             peer.set_max_packet_length(usize::MAX);
                             stream.set_max_packet_length(usize::MAX);
                         }
-                        if let Err(err) = relay(addr, &mut stream, &mut peer, limiter, id.clone()).await
+                        let (cancel_tx, cancel_rx) = watch::channel(false);
+                        let bytes = Arc::new(AtomicU64::new(0));
+                        SESSIONS.write().await.insert(
+                            rf.uuid.clone(),
+                            Arc::new(RelaySessionHandle {
+                                uuid: rf.uuid.clone(),
+                                id_a: peer_id,
+                                id_b: rf.id.clone(),
+                                client_a: peer_addr,
+                                client_b: addr,
+                                started_at: crate::common::now(),
+                                bytes: bytes.clone(),
+                                cancel: cancel_tx,
+                            }),
+                        );
+                        if let Err(err) = relay(
+                            addr,
+                            &mut stream,
+                            &mut peer,
+                            limiter,
+                            id.clone(),
+                            cancel_rx,
+                            bytes,
+                        )
+                        .await
                         {
                             log::info!("Relay of {} closed: {}", addr, err);
                         } else {
                             log::info!("Relay of {} closed", addr);
                         }
+                        SESSIONS.write().await.remove(&rf.uuid);
                         USAGE.write().await.remove(&id);
                     } else {
                         log::info!("New relay request {} from {}", rf.uuid, addr);
                         let generation = Arc::new(());
-                        peers.insert(rf.uuid.clone(), (generation.clone(), Box::new(stream)));
+                        peers.insert(
+                            rf.uuid.clone(),
+                            (generation.clone(), Box::new(stream), addr, rf.id.clone()),
+                        );
                         drop(peers);
                         sleep(30.).await;
                         expire_waiter(&mut *PEERS.lock().await, &rf.uuid, &generation);
@@ -619,8 +694,19 @@ async fn make_pair_(stream: impl StreamTrait, addr: SocketAddr, key: &str, limit
 
 /// Removes a waiting connection only if it still owns the requested pair ID.
 fn expire_waiter(peers: &mut HashMap<String, WaitingPeer>, id: &str, generation: &Arc<()>) {
-    if peers.get(id).map(|(current, _)| Arc::ptr_eq(current, generation)).unwrap_or(false) {
+    if peers.get(id).map(|(current, _, _, _)| Arc::ptr_eq(current, generation)).unwrap_or(false) {
         peers.remove(id);
+    }
+}
+
+/// Resolves when the admin terminates the session. Drops the receiver otherwise.
+async fn wait_cancel(mut rx: watch::Receiver<bool>) {
+    loop {
+        match rx.changed().await {
+            Ok(()) if *rx.borrow() => return,
+            Ok(()) => continue,
+            Err(_) => std::future::pending::<()>().await,
+        }
     }
 }
 
@@ -631,6 +717,8 @@ async fn relay(
     peer: &mut Box<dyn StreamTrait>,
     total_limiter: Limiter,
     id: String,
+    cancel: watch::Receiver<bool>,
+    session_bytes: Arc<AtomicU64>,
 ) -> ResultType<()> {
     let ip = addr.ip().to_string();
     // The dual-stack listener reports an IPv4 client as ::ffff:a.b.c.d; lists may hold either form.
@@ -695,6 +783,10 @@ async fn relay(
                 if last_recv_time.elapsed().as_secs() > 30 {
                     bail!("Timeout");
                 }
+            },
+            _ = wait_cancel(cancel.clone()) => {
+                log::info!("Relay {} terminated by admin", id);
+                break;
             }
         }
 
@@ -715,6 +807,7 @@ async fn relay(
                 id.clone(),
                 (elapsed as _, total as _, highest_s as _, speed as _),
             );
+            session_bytes.store((total / 8) as u64, Ordering::Relaxed);
             let delta = (total - last_total) as u64;
             last_total = total;
             if delta > 0 {
@@ -794,6 +887,7 @@ mod tests {
         let result = timeout(35_000, relay(
             "127.0.0.1:1".parse().unwrap(), &mut stream, &mut peer,
             Limiter::new(1_000_000.), "blocked-send-test".to_owned(),
+            watch::channel(false).1, Arc::new(AtomicU64::new(0)),
         )).await.expect("a blocked relay write must finish within its deadline");
         let error = result.expect_err("the blocked write must fail");
         assert!(error.downcast_ref::<tokio::time::error::Elapsed>().is_some());
@@ -803,6 +897,59 @@ mod tests {
     #[tokio::test]
     async fn blocked_writes_in_both_directions_time_out() {
         tokio::join!(check_blocked_send(false), check_blocked_send(true));
+    }
+
+    #[tokio::test]
+    async fn admin_terminate_lists_and_closes_active_session() {
+        let uuid = "test-terminate-session";
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let bytes = Arc::new(AtomicU64::new(0));
+        SESSIONS.write().await.insert(
+            uuid.to_owned(),
+            Arc::new(RelaySessionHandle {
+                uuid: uuid.to_owned(),
+                id_a: "peer-a".to_owned(),
+                id_b: "peer-b".to_owned(),
+                client_a: "192.0.2.1:1000".parse().unwrap(),
+                client_b: "198.51.100.2:2000".parse().unwrap(),
+                started_at: crate::common::now(),
+                bytes: bytes.clone(),
+                cancel: cancel_tx,
+            }),
+        );
+        let list = list_sessions().await;
+        let view = list.iter().find(|s| s.uuid == uuid).expect("session listed");
+        assert_eq!(view.id_a, "peer-a");
+        assert_eq!(view.id_b, "peer-b");
+        assert_eq!(view.client_a, "192.0.2.1:1000");
+        assert_eq!(view.client_b, "198.51.100.2:2000");
+        assert_eq!(view.bytes, 0);
+
+        let mut stream = TestStream {
+            data: None,
+            blocked: false,
+        };
+        let mut peer: Box<dyn StreamTrait> = Box::new(TestStream {
+            data: None,
+            blocked: false,
+        });
+        let relay_fut = relay(
+            "192.0.2.10:1".parse().unwrap(),
+            &mut stream,
+            &mut peer,
+            Limiter::new(1_000_000.),
+            "test-terminate".to_owned(),
+            cancel_rx,
+            bytes,
+        );
+        let terminate_fut = async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(terminate_session(uuid).await);
+        };
+        let (result, _) = tokio::join!(relay_fut, terminate_fut);
+        assert!(result.is_ok(), "relay returned error: {result:?}");
+        SESSIONS.write().await.remove(uuid);
+        assert!(!terminate_session(uuid).await);
     }
 
     #[tokio::test]
@@ -831,6 +978,8 @@ mod tests {
                     &mut peer,
                     Limiter::new(1_000_000.),
                     "blocklist-test".to_owned(),
+                    watch::channel(false).1,
+                    Arc::new(AtomicU64::new(0)),
                 ),
             )
             .await;
@@ -864,6 +1013,36 @@ mod tests {
                 "blocklist entry {entry}: {read:?}"
             );
         }
+    }
+}
+
+/// Snapshot of active paired relay sessions for the admin API and UI.
+pub(crate) async fn list_sessions() -> Vec<RelaySessionView> {
+    let now = crate::common::now();
+    let map = SESSIONS.read().await;
+    let mut out: Vec<RelaySessionView> = map
+        .values()
+        .map(|s| RelaySessionView {
+            uuid: s.uuid.clone(),
+            id_a: s.id_a.clone(),
+            id_b: s.id_b.clone(),
+            client_a: s.client_a.to_string(),
+            client_b: s.client_b.to_string(),
+            started_at: s.started_at,
+            duration_secs: now.saturating_sub(s.started_at),
+            bytes: s.bytes.load(Ordering::Relaxed),
+        })
+        .collect();
+    out.sort_by(|a, b| b.started_at.cmp(&a.started_at));
+    out
+}
+
+/// Requests termination of an active session by uuid. Returns false when unknown.
+pub(crate) async fn terminate_session(uuid: &str) -> bool {
+    let map = SESSIONS.read().await;
+    match map.get(uuid) {
+        Some(s) => s.cancel.send(true).is_ok(),
+        None => false,
     }
 }
 
@@ -1089,7 +1268,15 @@ mod waiter_tests {
         let old = Arc::new(());
         let current = Arc::new(());
         let mut peers: HashMap<String, WaitingPeer> = HashMap::new();
-        peers.insert("pair".to_owned(), (current.clone(), Box::new(TestStream)));
+        peers.insert(
+            "pair".to_owned(),
+            (
+                current.clone(),
+                Box::new(TestStream),
+                "127.0.0.1:1".parse().unwrap(),
+                String::new(),
+            ),
+        );
         expire_waiter(&mut peers, "pair", &old);
         assert!(peers.contains_key("pair"));
         expire_waiter(&mut peers, "pair", &current);

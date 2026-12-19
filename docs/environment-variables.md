@@ -43,6 +43,8 @@ in the inherited process environment.
 | `ADMIN_API_KEY` 🅴 | *(none)* | *(empty)* | Bearer token required on every request to the web management API (`Authorization: Bearer <key>`). Must be set when `ADMIN_PORT` is used; otherwise the API stays disabled. |
 | `ADMIN_BIND` 🅴 | *(none)* | `127.0.0.1` | Local address the admin API binds to. Defaults to localhost so the API is not network-reachable; set to `0.0.0.0` (or a specific interface) to expose it deliberately. |
 | `ADMIN_TLS_CERT` / `ADMIN_TLS_KEY` 🅴 | *(none)* | *(none)* | Paths to a PEM certificate and PKCS#8 private key. When both are set, the admin API serves HTTPS instead of HTTP. |
+| `ADMIN_RELAY_PORT` 🅴 | *(none)* | `ADMIN_PORT + 1` | Port of hbbr's internal session API. hbbs uses the same value to proxy `/api/sessions`; set it on both processes (or rely on `ADMIN_PORT` being shared, in which case both derive `ADMIN_PORT + 1`). |
+| `RELAY_ADMIN_URL` 🅴 | *(none)* | `http://127.0.0.1:<ADMIN_RELAY_PORT>` | Override for the hbbr session API URL that hbbs proxies to. Use e.g. `http://hbbr:21121` when hbbr runs in another container or host. |
 | `CONN_RATE_LIMIT` 🅴 | *(none)* | `120` | Maximum new TCP/WS connections accepted from one IP per `CONN_RATE_WINDOW_SECS`; excess connections are dropped. `0` disables rate limiting. Applies to non-loopback clients. |
 | `CONN_RATE_WINDOW_SECS` 🅴 | *(none)* | `60` | Sliding window, in seconds, for `CONN_RATE_LIMIT`. |
 | `WATCHDOG_TIMEOUT_SECS` 🅴 | *(none)* | `60` | Seconds without IO-loop progress before `hbbs` exits so its supervisor (systemd `Restart=always`, docker `restart`, s6) can restart it. Set to `0` to disable the watchdog. |
@@ -75,6 +77,10 @@ in the inherited process environment.
 | `RELAY_QUOTA_MB` 🅴 | *(none)* | `0` (unlimited) | Per-IP cumulative relayed-data quota in MB. Once an IP's cumulative usage reaches the quota, new relay requests from that IP are refused and active relays are closed; usage persists in memory until `reset-usage` / restart. |
 | `CONN_RATE_LIMIT` 🅴 | *(none)* | `120` | Maximum new relay connections accepted from one IP per `CONN_RATE_WINDOW_SECS`; excess connections are dropped. `0` disables rate limiting. |
 | `CONN_RATE_WINDOW_SECS` 🅴 | *(none)* | `60` | Sliding window, in seconds, for `CONN_RATE_LIMIT`. |
+| `ADMIN_PORT` 🅴 | *(none)* | *(disabled)* | When set together with `ADMIN_API_KEY`, hbbr serves its internal session API on `ADMIN_PORT + 1` (unless `ADMIN_RELAY_PORT` is set). Share the same `ADMIN_PORT`/`ADMIN_API_KEY` with hbbs so its admin API can proxy sessions. |
+| `ADMIN_API_KEY` 🅴 | *(none)* | *(empty)* | Bearer token for hbbr's internal session API. Must match hbbs's `ADMIN_API_KEY`. |
+| `ADMIN_RELAY_PORT` 🅴 | *(none)* | `ADMIN_PORT + 1` | Explicit port for hbbr's internal session API. Overrides the `ADMIN_PORT + 1` derivation. |
+| `ADMIN_RELAY_BIND` 🅴 | *(none)* | `127.0.0.1` | Local address hbbr's internal session API binds to. Keep loopback unless hbbs runs on another host/container. |
 
 ### Relay bandwidth / QoS
 
@@ -157,6 +163,8 @@ Authorization: Bearer <ADMIN_API_KEY>
 |--------|------|---------|
 | `GET` | `/api/peers` | List all peers currently in memory (id, IP, online state, seconds since last registration). |
 | `GET` | `/api/peers/:id` | Show one peer by id (`404` when unknown). |
+| `GET` | `/api/sessions` | List active relay sessions with both legs (`id_a`, `id_b`, `client_a`, `client_b` as `ip:port`), `uuid`, `started_at`, `duration_secs`, and relayed `bytes`. Returns `502` if hbbr's session API is unreachable. |
+| `POST` | `/api/sessions/:uuid/terminate` | Terminate an active relay session; returns `200` with `{"terminated": true, "uuid": ...}`, `404` when unknown, `400` for an invalid uuid. |
 | `GET` | `/api/config` | Return configured relay servers and the `always-use-relay` flag. |
 | `POST` | `/api/config/always-use-relay` | JSON body `{"enabled": true|false}` to force all sessions through the relay at runtime. |
 
@@ -173,7 +181,33 @@ curl -H 'Authorization: Bearer supersecret' http://127.0.0.1:21120/api/peers
 curl -X POST -H 'Authorization: Bearer supersecret' \
   -H 'Content-Type: application/json' \
   -d '{"enabled": true}' http://127.0.0.1:21120/api/config/always-use-relay
+
+# List active relay sessions (which IPs are paired).
+curl -H 'Authorization: Bearer supersecret' http://127.0.0.1:21120/api/sessions
+
+# Terminate a session by uuid.
+curl -X POST -H 'Authorization: Bearer supersecret' \
+  http://127.0.0.1:21120/api/sessions/<uuid>/terminate
 ```
+
+### Session management (hbbr)
+
+Active relay sessions live in `hbbr`, while the public admin API runs in `hbbs`.
+When `ADMIN_PORT` and `ADMIN_API_KEY` are set, `hbbr` serves a loopback-only
+session API on `ADMIN_PORT + 1` (or `ADMIN_RELAY_PORT`, default bind
+`ADMIN_RELAY_BIND=127.0.0.1`) with the same bearer token, and `hbbs` proxies
+`/api/sessions` and `/api/sessions/:uuid/terminate` to it. The admin UI shows a
+"Sessions (Relay)" table with both endpoints, duration, bytes, and a terminate
+button.
+
+For a single-host deployment (systemd or the s6 image), set the same
+`ADMIN_PORT` and `ADMIN_API_KEY` for both `hbbs` and `hbbr`; no extra config is
+needed. To use a different port or host, set `ADMIN_RELAY_PORT` on both, or set
+`RELAY_ADMIN_URL` on `hbbs` (e.g. `RELAY_ADMIN_URL=http://hbbr:21121` with
+`ADMIN_RELAY_BIND=0.0.0.0` on `hbbr` when it runs in another container).
+
+Direct (peer-to-peer) RustDesk sessions do not pass through the server, so they
+are not listed or terminable here; only relayed sessions are.
 
 ### Binding and TLS
 
@@ -194,7 +228,9 @@ serves plain HTTP and logs a warning. When binding beyond localhost without
 built-in TLS, place it behind a reverse proxy that terminates TLS — the token is
 a bearer credential sent in the clear over HTTP.
 
-Only `hbbs` runs this API; `hbbr` does not.
+The public admin API (and the console UI) runs on `hbbs`. `hbbr` only serves its
+loopback-only session API under `/api/sessions`, which `hbbs` proxies to as described
+in [Session management](#session-management-hbbr).
 
 ## Database
 

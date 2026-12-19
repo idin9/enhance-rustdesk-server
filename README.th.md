@@ -3,8 +3,9 @@
 เซิร์ฟเวอร์ RustDesk แบบโฮสต์เอง (Self-hosted) สำหรับให้บริการ **ID/Rendezvous (`hbbs`)**
 และ **Relay (`hbbr`)** พร้อมฟีเจอร์สำหรับผู้ดูแลระบบที่เพิ่มเข้ามา:
 
-- **Web Management API** — ดูข้อมูล peer/connection และปรับค่าระบบผ่าน HTTP/HTTPS
-- **Web Admin Console** — หน้าเว็บผู้ดูแลระบบแบบ single-page ที่ `/` (ตาราง peer, ค้นหา, สรุปจำนวน, รีเฟรชอัตโนมัติ, สลับ always-use-relay)
+- **Web Management API** — ดูข้อมูล peer, session ที่เชื่อมต่อผ่าน relay (คู่ IP) และปรับค่าระบบผ่าน HTTP/HTTPS
+- **จัดการ session** — ดูว่า IP ใดเชื่อมต่อกับ IP ใด และตัดการเชื่อมต่อ session ที่กำลังทำงานได้
+- **Web Admin Console** — หน้าเว็บผู้ดูแลระบบแบบ single-page ที่ `/` (ตาราง peer และ session, ค้นหา, สรุปจำนวน, รีเฟรชอัตโนมัติ, สลับ always-use-relay, ตัด session)
 - **ความปลอดภัย** — Bearer Token (`ADMIN_API_KEY`), TLS ในตัว (`ADMIN_TLS_CERT`/`ADMIN_TLS_KEY`) และผูกค่าเริ่มต้นไว้ที่ `127.0.0.1`
 - **Self-healing** — Watchdog ตรวจสอบว่า I/O loop ยังทำงาน ถ้าหยุดจะจบโปรเซสเพื่อให้ supervisor (systemd/docker/s6) รีสตาร์ท
 - **AAA / Quota** — นับปริมาณข้อมูลที่ relay ต่อ IP และกำหนดโควตา (`RELAY_QUOTA_MB`)
@@ -244,6 +245,8 @@ Authorization: Bearer <ADMIN_API_KEY>
 |---|---|---|
 | `GET` | `/api/peers` | รายการ peer ทั้งหมดในหน่วยความจำ (id, IP, สถานะออนไลน์, วินาทีตั้งแต่ลงทะเบียนล่าสุด) |
 | `GET` | `/api/peers/:id` | ข้อมูล peer รายตัว (คืน `404` หากไม่พบ) |
+| `GET` | `/api/sessions` | รายการ relay session ที่กำลังทำงาน พร้อมทั้งสองฝั่ง (`id_a`, `id_b`, `client_a`, `client_b` เป็น `ip:port`), `uuid`, `started_at`, `duration_secs` และ `bytes` (คืน `502` หากต่อ hbbr session API ไม่ได้) |
+| `POST` | `/api/sessions/:uuid/terminate` | ตัดการเชื่อมต่อ relay session (`200` พร้อม `{"terminated": true, "uuid": ...}`, `404` หากไม่พบ, `400` หาก uuid ไม่ถูกต้อง) |
 | `GET` | `/api/config` | แสดง relay servers และค่า `always-use-relay` |
 | `POST` | `/api/config/always-use-relay` | JSON `{"enabled": true\|false}` เพื่อบังคับให้ทุกเซสชันผ่าน relay ทันที |
 
@@ -267,9 +270,33 @@ curl -X POST -H 'Authorization: Bearer supersecret' \
   -H 'Content-Type: application/json' \
   -d '{"enabled": true}' \
   http://127.0.0.1:21120/api/config/always-use-relay
+
+# ดู relay session ที่กำลังเชื่อมต่อ (คู่ IP)
+curl -H 'Authorization: Bearer supersecret' http://127.0.0.1:21120/api/sessions
+
+# ตัดการเชื่อมต่อ session ตาม uuid
+curl -X POST -H 'Authorization: Bearer supersecret' \
+  http://127.0.0.1:21120/api/sessions/<uuid>/terminate
 ```
 
-> Admin API รันอยู่บน `hbbs` เท่านั้น (`hbbr` ไม่มี API นี้)
+> Admin API สาธารณะรันอยู่บน `hbbs` ส่วน relay session อยู่ใน `hbbr` ซึ่งมี
+> session API ภายในแบบ loopback ให้ `hbbs` proxy ต่อไป (ดูหัวข้อถัดไป)
+
+#### การจัดการ session (hbbr)
+
+เมื่อกำหนด `ADMIN_PORT` และ `ADMIN_API_KEY` ให้ `hbbr` จะเปิด session API ที่พอร์ต
+`ADMIN_PORT + 1` (หรือ `ADMIN_RELAY_PORT`) ผูกกับ `ADMIN_RELAY_BIND` (ค่าเริ่มต้น
+`127.0.0.1`) และใช้ Bearer token เดียวกัน `hbbs` จะ proxy `/api/sessions` และ
+`/api/sessions/:uuid/terminate` ไปที่ `http://127.0.0.1:<ADMIN_PORT + 1>` โดยอัตโนมัติ
+
+สำหรับการติดตั้งบนเครื่องเดียว (systemd หรืออิมเมจ s6) ให้ตั้ง `ADMIN_PORT` และ
+`ADMIN_API_KEY` เดียวกันให้ทั้ง `hbbs` และ `hbbr` ก็ใช้งานได้ทันที หากต้องการเปลี่ยนพอร์ต
+ให้กำหนด `ADMIN_RELAY_PORT` ให้ทั้งสองตัว หาก `hbbr` อยู่คนละ container หรือคนละเครื่อง
+ให้ตั้ง `ADMIN_RELAY_BIND=0.0.0.0` ที่ `hbbr` และ `RELAY_ADMIN_URL` ที่ `hbbs`
+(เช่น `RELAY_ADMIN_URL=http://hbbr:21121`)
+
+> session แบบ direct (peer-to-peer) ไม่ได้ผ่านเซิร์ฟเวอร์ จึงไม่แสดงและตัดไม่ได้จากที่นี่
+> จะเห็นและตัดได้เฉพาะ session ที่ผ่าน relay เท่านั้น
 
 #### การผูกที่อยู่ (Bind)
 
@@ -283,9 +310,10 @@ curl -X POST -H 'Authorization: Bearer supersecret' \
 (origin เดียวกับ API จึงไม่ต้องตั้ง CORS) เปิด `http://127.0.0.1:21120/`
 (หรือ `https://<host>:21120/` เมื่อเปิด TLS) แล้วกรอก `ADMIN_API_KEY` หน้าเว็บจะแสดง:
 
+- ตาราง session (Relay) พร้อมทั้งสองฝั่ง, ระยะเวลา, ปริมาณข้อมูล และปุ่มตัดการเชื่อมต่อ
 - ตาราง peer พร้อมป้ายสถานะออนไลน์และเวลาที่เห็นล่าสุด
 - ค้นหา peer ตาม ID หรือ IP
-- สรุปจำนวน (peers ทั้งหมด, ออนไลน์, เวลาอัปเดตล่าสุด)
+- สรุปจำนวน (peers ทั้งหมด, ออนไลน์, sessions, เวลาอัปเดตล่าสุด)
 - รีเฟรชอัตโนมัติทุก 10 วินาที
 - สวิตช์ `always-use-relay` และรายการ relay servers
 

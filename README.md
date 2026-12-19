@@ -3,8 +3,9 @@
 Self-hosted **RustDesk ID/Rendezvous (`hbbs`)** and **Relay (`hbbr`)** servers with
 administrator features added on top of the upstream open-source server:
 
-- **Web Management API** — inspect peers/connections and change runtime settings over HTTP/HTTPS
-- **Web Admin Console** — built-in single-page UI at `/` (peer table, search, totals, auto-refresh, relay toggle)
+- **Web Management API** — inspect peers, active relay sessions (paired IPs), and change runtime settings over HTTP/HTTPS
+- **Session control** — list which client IPs are connected and terminate an active relay session
+- **Web Admin Console** — built-in single-page UI at `/` (peer and session tables, search, totals, auto-refresh, relay toggle, terminate sessions)
 - **Security** — Bearer token (`ADMIN_API_KEY`), built-in TLS (`ADMIN_TLS_CERT`/`ADMIN_TLS_KEY`), localhost-by-default bind
 - **Self-healing** — IO-loop watchdog that exits on stalls so a supervisor (systemd/Docker/s6) restarts the server
 - **AAA / Quota** — per-IP relayed-data accounting (`ip-usage`) and enforcement (`RELAY_QUOTA_MB`)
@@ -242,6 +243,8 @@ Authorization: Bearer <ADMIN_API_KEY>
 |---|---|---|
 | `GET` | `/api/peers` | List all peers currently in memory (id, IP, online state, seconds since last registration) |
 | `GET` | `/api/peers/:id` | Show one peer by id (`404` when unknown) |
+| `GET` | `/api/sessions` | List active relay sessions with both legs (`id_a`, `id_b`, `client_a`, `client_b` as `ip:port`), `uuid`, `started_at`, `duration_secs`, and relayed `bytes`; `502` if hbbr's session API is unreachable |
+| `POST` | `/api/sessions/:uuid/terminate` | Terminate an active relay session (`200` with `{"terminated": true, "uuid": ...}`, `404` when unknown, `400` for invalid uuid) |
 | `GET` | `/api/config` | Show relay servers and the `always-use-relay` flag |
 | `POST` | `/api/config/always-use-relay` | JSON `{"enabled": true\|false}` to force all sessions through the relay at runtime |
 
@@ -265,9 +268,34 @@ curl -X POST -H 'Authorization: Bearer supersecret' \
   -H 'Content-Type: application/json' \
   -d '{"enabled": true}' \
   http://127.0.0.1:21120/api/config/always-use-relay
+
+# List active relay sessions (which IPs are paired)
+curl -H 'Authorization: Bearer supersecret' http://127.0.0.1:21120/api/sessions
+
+# Terminate a session by uuid
+curl -X POST -H 'Authorization: Bearer supersecret' \
+  http://127.0.0.1:21120/api/sessions/<uuid>/terminate
 ```
 
-> Only `hbbs` runs this API (`hbbr` does not).
+> The public admin API runs on `hbbs`. Active relay sessions live in `hbbr`, which
+> serves an internal loopback session API that `hbbs` proxies to (see below).
+
+#### Session management (hbbr)
+
+When `ADMIN_PORT` and `ADMIN_API_KEY` are set, `hbbr` serves its session API on
+`ADMIN_PORT + 1` (or `ADMIN_RELAY_PORT`) bound to `ADMIN_RELAY_BIND` (default
+`127.0.0.1`), using the same Bearer token. `hbbs` proxies `/api/sessions` and
+`/api/sessions/:uuid/terminate` to it, defaulting to
+`http://127.0.0.1:<ADMIN_PORT + 1>`.
+
+For a single-host deployment (systemd or the s6 image), set the same
+`ADMIN_PORT` and `ADMIN_API_KEY` for both `hbbs` and `hbbr`. To override the
+port, set `ADMIN_RELAY_PORT` on both. If `hbbr` runs in another container or
+host, set `ADMIN_RELAY_BIND=0.0.0.0` on `hbbr` and `RELAY_ADMIN_URL` on `hbbs`
+(e.g. `http://hbbr:21121`).
+
+Direct (peer-to-peer) RustDesk sessions do not pass through the server, so they
+are not listed or terminable here. Only relayed sessions appear.
 
 #### Binding
 
@@ -283,8 +311,9 @@ curl -X POST -H 'Authorization: Bearer supersecret' \
 enter `ADMIN_API_KEY`, and the console shows:
 
 - Peer table with online badge and last-seen age
+- Sessions (Relay) table with both endpoints, duration, bytes, and a terminate button
 - Search by peer ID or IP
-- Totals (all peers, online, last update)
+- Totals (all peers, online, active sessions, last update)
 - Auto-refresh every 10 seconds
 - `always-use-relay` toggle and the relay-server list
 

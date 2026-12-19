@@ -246,10 +246,17 @@ impl RendezvousServer {
         rs.parse_relay_servers(&get_arg("relay-servers"));
         let admin_port: Option<u16> = get_arg("ADMIN_PORT").parse().ok();
         let admin_key = get_arg("ADMIN_API_KEY");
-        if let Some(port) = admin_port {
+        if let Some(admin_port) = admin_port {
             if admin_key.is_empty() {
                 log::warn!("ADMIN_PORT set but ADMIN_API_KEY is empty; admin API disabled");
             } else {
+                let relay_admin_port = get_arg_opt("ADMIN_RELAY_PORT")
+                    .and_then(|v| v.parse::<u16>().ok())
+                    .unwrap_or_else(|| admin_port.saturating_add(1));
+                let relay_admin_url = get_arg_opt("RELAY_ADMIN_URL")
+                    .map(|v| v.trim().trim_end_matches('/').to_owned())
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or_else(|| format!("http://127.0.0.1:{relay_admin_port}"));
                 let pm = rs.pm.clone();
                 let relay_servers = rs.relay_servers.clone();
                 tokio::spawn(async move {
@@ -257,8 +264,9 @@ impl RendezvousServer {
                         pm,
                         api_key: admin_key,
                         relay_servers,
+                        relay_admin_url,
                     };
-                    if let Err(err) = crate::admin::start(port, state).await {
+                    if let Err(err) = crate::admin::start(admin_port, state).await {
                         log::error!("admin server: {err}");
                     }
                 });
